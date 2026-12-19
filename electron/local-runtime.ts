@@ -91,9 +91,13 @@ import { ReceptionOperationsService } from './reception-operation-service'
 import { createPlatformLearningService } from './platform-learning-service'
 import { PlatformOrderService } from './platform-order-service'
 import { createPddOrderProvider } from './pdd-order-provider'
-import { createPddLearningProvider } from './pdd-learning-provider'
+import { createPddLearningProvider, type PddProductCollectInput } from './pdd-learning-provider'
 import { createPddOperationsProvider } from './pdd-operations-provider'
+import { createDoudianLearningProvider } from './doudian-learning-provider'
+import { createDoudianOperationsProvider } from './doudian-operations-provider'
 import { platformLearningOpenSourceSchema } from '../src/shared/contracts/platform-learning'
+import type { PlatformLearningCollectInput } from '../src/shared/contracts/platform-learning'
+import type { PlatformOperationsPort } from '../src/shared/contracts/platform-operations'
 import { RuntimeResourceDisposer } from './runtime-disposal'
 import { PlatformWriteCoordinator } from './platform-write-coordinator'
 import {
@@ -513,7 +517,9 @@ export function createLocalRuntime(options: {
         )
       }
       platformAdapters.set(store.id, adapter)
-      if (store.platform === 'pdd-web') {
+      if (store.platform === 'pdd-web' || store.platform === 'doudian-client') {
+        // Doudian exposes sendText/focusConversation and may omit reviewHistory;
+        // bind only wraps methods that exist, so it can share the store mutex safely.
         const coordinated = platformWrites.bind(store.id, adapter)
         operationAdapters.set(store.id, coordinated.operations)
         return coordinated.backend
@@ -722,13 +728,54 @@ export function createLocalRuntime(options: {
         'buildIdentityScript',
       ).buildIdentityScript({ timeoutMs: 5000, refresh: true }),
   }
-  const learningProvider = createPddLearningProvider(providerOptions)
+  const pddLearningProvider = createPddLearningProvider(providerOptions)
+  const doudianLearningProvider = createDoudianLearningProvider({
+    getStore: providerStore,
+    getAdapter: (id: string) => platformAdapters.get(id),
+    accountId,
+    assertActive,
+  })
+  const learningProvider = {
+    async identity(storeId: string) {
+      const store = providerStore(storeId)
+      if (!store) throw Error('店铺已移除')
+      if (!platformAdapters.has(storeId)) {
+        await localBackend.execute({ action: 'open-store', storeId })
+        assertActive()
+        if (!providerStore(storeId)) throw Error('店铺已移除')
+      }
+      return store.platform === 'doudian-client'
+        ? doudianLearningProvider.identity(storeId)
+        : pddLearningProvider.identity(storeId)
+    },
+    collectProducts(input: PddProductCollectInput) {
+      return input.identity.platform === 'doudian-client'
+        ? doudianLearningProvider.collectProducts(input)
+        : pddLearningProvider.collectProducts(input)
+    },
+    collectChats(input: PlatformLearningCollectInput) {
+      return input.identity.platform === 'doudian-client'
+        ? doudianLearningProvider.collectChats(input)
+        : pddLearningProvider.collectChats(input)
+    },
+    reveal(storeId: string, source: 'products' | 'chats') {
+      const store = providerStore(storeId)
+      if (!store) throw Error('店铺已移除')
+      return store.platform === 'doudian-client'
+        ? doudianLearningProvider.reveal(storeId, source)
+        : pddLearningProvider.reveal(storeId, source)
+    },
+    dispose() {
+      pddLearningProvider.dispose()
+      doudianLearningProvider.dispose()
+    },
+  }
   const knowledgePipeline = createKnowledgePipelineCoordinator()
   knowledgePipeline.register(
     createKnowledgeCollector({
       repository: knowledgeRepository,
       provider: learningProvider,
-      readImage: learningProvider.readProductImage,
+      readImage: pddLearningProvider.readProductImage,
       assertActive,
       getStore: providerStore,
       changed: () => {
@@ -804,6 +851,7 @@ export function createLocalRuntime(options: {
       read()
         .stores.filter(
           (store) =>
+            // 抖店身份/接待只读链路已接通；商品采集尚未接入，日检保持 PDD-only。
             store.platform === 'pdd-web' &&
             store.runtime.authenticated === true &&
             store.runtime.open,
@@ -863,18 +911,6 @@ export function createLocalRuntime(options: {
     workspaceId,
     port: {
       ...learningProvider,
-      async identity(storeId) {
-        const store = providerStore(storeId)
-        if (!store) throw Error('店铺已移除')
-        if (store.platform !== 'pdd-web') throw Error('此平台的主动学习采集尚未接入')
-        // 重启后保留登录分区但尚未建立适配器；采集入口复用正常打开店铺流程。
-        if (!platformAdapters.has(storeId)) {
-          await localBackend.execute({ action: 'open-store', storeId })
-          assertActive()
-          if (!providerStore(storeId)) throw Error('店铺已移除')
-        }
-        return learningProvider.identity(storeId)
-      },
       storeProducts: productWriter.write,
       assertActive,
       async listPacks() {
@@ -923,6 +959,50 @@ export function createLocalRuntime(options: {
       },
     },
   })
+  const pddOperationsProvider = createPddOperationsProvider({
+    ...providerOptions,
+    workspaceId,
+    getAdapter: (id: string) => operationAdapters.get(id),
+    withExclusive: (storeId, operation) => platformWrites.exclusive(storeId, operation),
+    transferKeywords: (storeId) => {
+      const snapshot = read()
+      return snapshot.handoffByStore[storeId]?.keywords ?? snapshot.config.safety.handoffKeywords
+    },
+  })
+  const doudianOperationsProvider = createDoudianOperationsProvider({
+    workspaceId,
+    getStore: providerStore,
+    getAdapter: (id: string) => operationAdapters.get(id),
+    assertActive: (storeId) => {
+      if (!providerStore(storeId)) throw Error('店铺已移除')
+    },
+    withExclusive: (storeId, operation) => platformWrites.exclusive(storeId, operation),
+  })
+  const operationProviderForStore = (storeId: string): PlatformOperationsPort => {
+    const store = providerStore(storeId)
+    if (!store) throw Error('店铺已移除')
+    if (store.platform === 'pdd-web') return pddOperationsProvider
+    if (store.platform === 'doudian-client') return doudianOperationsProvider
+    throw Error('当前平台原生接待操作尚未接通')
+  }
+  const operationsProvider: PlatformOperationsPort = {
+    read: (scope) => operationProviderForStore(scope.storeId).read(scope),
+    observe: (scope) => operationProviderForStore(scope.storeId).observe(scope),
+    prepare: (input) => operationProviderForStore(input.storeId).prepare(input),
+    revalidate: (prepared) =>
+      operationProviderForStore(prepared.target.storeId).revalidate(prepared),
+    execute: (prepared, options) =>
+      operationProviderForStore(prepared.target.storeId).execute(prepared, options),
+    inspect: (prepared) => {
+      const provider = operationProviderForStore(prepared.target.storeId)
+      return provider.inspect
+        ? provider.inspect(prepared)
+        : Promise.resolve({
+            status: 'uncertain' as const,
+            reason: '平台未提供只读结果核对，请打开原平台人工核对',
+          })
+    },
+  }
   const scheduler = createFileScheduler({
     timedTasksEnabled: false,
     workspaceId,
@@ -938,6 +1018,8 @@ export function createLocalRuntime(options: {
       const snapshot = read()
       const store = snapshot.stores.find((store) => store.id === task.storeId)
       if (!store) return '店铺不存在或已移除'
+      if (store.platform === 'doudian-client')
+        return doudianOperationsProvider.capability(task.action.kind)
       if (store.platform !== 'pdd-web') return '当前平台原生接待操作尚未接通；任务未发送'
       return ''
     },
@@ -947,21 +1029,11 @@ export function createLocalRuntime(options: {
     scheduler,
     encryption: safeStorage,
   })
-  const operationsProvider = createPddOperationsProvider({
-    ...providerOptions,
-    workspaceId,
-    getAdapter: (id: string) => operationAdapters.get(id),
-    withExclusive: (storeId, operation) => platformWrites.exclusive(storeId, operation),
-    transferKeywords: (storeId) => {
-      const snapshot = read()
-      return snapshot.handoffByStore[storeId]?.keywords ?? snapshot.config.safety.handoffKeywords
-    },
-  })
   const operations = new ReceptionOperationsService({
     workspaceId,
     stores: () =>
       read()
-        .stores.filter((store) => store.platform === 'pdd-web')
+        .stores.filter((store) => ['pdd-web', 'doudian-client'].includes(store.platform))
         .map((store) => store.id),
     scheduler,
     automation,
@@ -986,6 +1058,7 @@ export function createLocalRuntime(options: {
     () => knowledgeDaily.dispose(),
     () => storeSync.dispose(),
     () => operations.dispose(),
+    () => doudianOperationsProvider.dispose(),
     () => platformWrites.dispose(),
     () => featureParent?.removeListener('closed', closeFeatureWindows),
     () => learning.dispose(),
@@ -1207,7 +1280,13 @@ export function createLocalRuntime(options: {
       const store = assistStores().find((item) => item.id === request.storeId)
       if (!store || !['pdd-web', 'doudian-client'].includes(store.platform))
         throw new Error('此店铺尚未接入平台后台')
-      if (store.platform !== 'pdd-web') throw new Error('抖店平台工单和售后暂未接入')
+      if (store.platform === 'doudian-client') {
+        await assistHost.open(
+          { id: store.id, platform: 'doudian-client' },
+          assistBackendUrl('doudian-client'),
+        )
+        return
+      }
       if (request.id) {
         const record = assistSnapshot().stores.find(
           (item) => item.storeId === request.storeId && item.kind === request.kind,
